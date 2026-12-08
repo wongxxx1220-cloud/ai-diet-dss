@@ -4,6 +4,7 @@ import pandas as pd
 import altair as alt
 import json
 import re
+import urllib.request
 from io import BytesIO
 from datetime import datetime
 
@@ -18,6 +19,12 @@ try:
     HAS_OPENAI = True
 except ImportError:
     HAS_OPENAI = False
+
+try:
+    from streamlit_js_eval import get_geolocation
+    HAS_JS_GEO = True
+except ImportError:
+    HAS_JS_GEO = False
 
 # ==============================================================================
 # 0. 页面基础配置与自定义 UI 样式 (对应评分表：可视化与 UI 设计)
@@ -97,7 +104,7 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-DB_PATH = "diet_dss_v2.db"
+DB_PATH = "diet_dss_v3.db"
 
 # ==============================================================================
 # 1. 数据层 (SQLite 四张核心表：用户表、膳食外卖库、收藏表、历史记录表)
@@ -108,7 +115,6 @@ def get_conn():
 def init_db():
     with get_conn() as conn:
         cursor = conn.cursor()
-        # 表1：用户身体与目标档案表 (users)
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 user_id TEXT PRIMARY KEY,
@@ -126,7 +132,6 @@ def init_db():
                 updated_at TEXT
             )
         """)
-        # 表2：外卖商家与健康食谱统一资源表 (food_items)
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS food_items (
                 item_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -149,7 +154,6 @@ def init_db():
                 is_seafood INTEGER DEFAULT 0
             )
         """)
-        # 表3：用户收藏表 (favorites)
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS favorites (
                 fav_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -159,7 +163,6 @@ def init_db():
                 UNIQUE(user_id, item_id)
             )
         """)
-        # 表4：历史测算与推荐记录表 (history_logs)
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS history_logs (
                 log_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -176,7 +179,6 @@ def init_db():
             )
         """)
 
-        # 初始化外卖与食谱双模式演示数据
         cursor.execute("SELECT COUNT(*) FROM food_items")
         if cursor.fetchone()[0] == 0:
             seed_items = [
@@ -188,7 +190,7 @@ def init_db():
                 ("点外卖", "绿野仙踪·波奇饭实验室", "轻食减脂", "炙烤三文鱼牛油果波奇饭", 4.9, 1.1, 28, 34.0, 460, 45, 29, 16, "优质Omega-3,塑型优选,营养均衡", "美团/饿了么搜【绿野仙踪波奇】，优质不饱和脂肪酸", 0, 0, 1),
                 ("点外卖", "粤记烧腊·港式茶餐厅", "中式快餐", "白切鸡腿双拼时蔬饭(去皮)", 4.8, 1.2, 29, 26.0, 540, 58, 39, 14, "高蛋白低脂,增肌增重友军,原汁原味", "美团/饿了么搜【粤记烧腊】，备注鸡肉去皮减掉一半脂肪", 0, 1, 0),
                 ("点外卖", "麦田厨房·意面简餐", "日韩西式", "黑椒嫩牛柳全麦意面", 4.7, 1.3, 30, 27.0, 510, 56, 33, 14, "慢碳水,低GI控糖,运动后补充", "美团/饿了么搜【麦田厨房】，全麦面条升糖慢", 0, 1, 0),
-                ("点外卖", "云滇过桥米线", "面食粉类", "原味土鸡汤过桥米线", 4.8, 0.4, 18, 18.5, 490, 64, 24, 13, "出餐极快,汤鲜味美,清淡暖胃", "美团/饿了么搜【云滇米线】，校园东门最近快餐", 0, 1, 0),
+                ("点外卖", "云滇过桥米线", "面食粉类", "原味土鸡汤过桥米线", 4.8, 0.4, 18, 18.5, 490, 64, 24, 13, "出餐极快,汤鲜味美,清淡暖胃", "美团/饿了么搜【云滇米线】，出餐速度快适合赶时间", 0, 1, 0),
                 ("点外卖", "霸王麻辣烫(骨汤版)", "中式快餐", "自选高蛋白减脂麻辣烫(菌菇清汤)", 4.5, 0.6, 21, 21.0, 420, 35, 34, 12, "自由搭配,多蔬少碳,清汤控卡", "美团/饿了么搜【霸王麻辣烫】，推荐选魔芋丝+鸡胸+娃娃菜", 0, 1, 0),
                 ("点外卖", "川香小馆·现炒盖饭", "中式快餐", "农家小炒肉盖饭(少油微辣)", 4.7, 0.9, 26, 22.0, 680, 76, 28, 26, "现炒锅气,高热量饱腹,增重推荐", "美团/饿了么搜【川香小馆】，适合高消耗日或增重人群", 1, 1, 0),
                 ("点外卖", "东京食堂·日式照烧", "日韩西式", "日式照烧巴沙鱼排定食", 4.8, 1.4, 31, 28.0, 470, 50, 35, 12, "无刺高蛋白,少油煎烤,口感嫩滑", "美团/饿了么搜【东京食堂】，优质白肉蛋白", 0, 1, 1),
@@ -275,9 +277,28 @@ def get_user_history(user_id):
         )
 
 # ==============================================================================
-# 2. 业务逻辑层：异常输入校验 + BMR/TDEE 代谢模型 + DSS 评分排序
+# 2. 地理位置解析 & 业务逻辑层 (GPS逆地理编码 + 异常校验 + BMR/TDEE + DSS评分)
 # ==============================================================================
-def validate_user_inputs(age, height_cm, weight_kg, budget):
+@st.cache_data(ttl=600, show_spinner=False)
+def reverse_geocode_coords(lat: float, lon: float) -> str:
+    """将真实GPS经纬度转换为中文地址描述（超时自动降级，不影响演示速度）"""
+    try:
+        url = f"https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat={lat}&lon={lon}&accept-language=zh-CN"
+        req = urllib.request.Request(url, headers={"User-Agent": "MIS-Diet-DSS-StudentProject/1.0"})
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            addr = data.get("address", {})
+            city = addr.get("city") or addr.get("town") or addr.get("state") or ""
+            district = addr.get("county") or addr.get("suburb") or addr.get("district") or ""
+            road = addr.get("road") or addr.get("neighbourhood") or addr.get("amenity") or ""
+            loc_str = "".join([x for x in [city, district, road] if x])
+            if loc_str:
+                return f"{loc_str}附近"
+    except Exception:
+        pass
+    return f"实时GPS定位点 ({lat:.4f}°N, {lon:.4f}°E)"
+
+def validate_user_inputs(age, height_cm, weight_kg, budget, is_custom_occ=False, custom_occ_text=""):
     """输入合法性校验：防止负数、零值及异常极值导致系统报错"""
     errors = []
     if height_cm is None or height_cm <= 0:
@@ -296,26 +317,36 @@ def validate_user_inputs(age, height_cm, weight_kg, budget):
     if budget is None or budget <= 0:
         errors.append("预算金额不能为负数或 0")
 
+    if is_custom_occ and not custom_occ_text.strip():
+        errors.append("您选择了【其他（请自定义输入）】职业，请在下方输入框填写具体职业或活动状态")
+
     return errors
 
 def calculate_metabolism_and_macros(gender, age, height_cm, weight_kg, occupation, exercise_habit, diet_goal):
     """
-    使用 Mifflin-St Jeor 公式计算 BMR 基础代谢与 TDEE 每日总消耗，
-    并根据【减脂 / 塑型 / 养生 / 增重】目标拆解碳水、蛋白质、脂肪热量分配
+    计算 BMR 基础代谢与 TDEE 每日总消耗，
+    并根据【减脂 / 塑型 / 养生 / 增重 / 维持当前状态】拆解三大营养素热量分配
     """
-    # 1. 计算 BMR
     if gender == "女性":
         bmr = 10 * weight_kg + 6.25 * height_cm - 5 * age - 161
     else:
         bmr = 10 * weight_kg + 6.25 * height_cm - 5 * age + 5
     bmr = round(bmr, 0)
 
-    # 2. 综合职业活动量与运动习惯确定活动系数 (PAL)
-    occ_factor = {
-        "学生 / 办公室久坐": 1.20,
-        "教师 / 站立服务岗": 1.35,
-        "户外 / 体力劳动岗": 1.55
-    }.get(occupation, 1.20)
+    # 职业活动系数（支持自定义职业智能识别）
+    if occupation == "学生 / 办公室久坐":
+        occ_factor = 1.20
+    elif occupation == "教师 / 站立服务岗":
+        occ_factor = 1.35
+    elif occupation == "户外 / 体力劳动岗":
+        occ_factor = 1.55
+    else:
+        if any(k in occupation for k in ["体力", "建筑", "快递", "外卖", "搬运", "教练", "户外"]):
+            occ_factor = 1.50
+        elif any(k in occupation for k in ["站立", "服务", "医护", "护士", "销售", "老师", "教师"]):
+            occ_factor = 1.35
+        else:
+            occ_factor = 1.25
 
     ex_bonus = {
         "几乎不运动": 0.00,
@@ -326,7 +357,7 @@ def calculate_metabolism_and_macros(gender, age, height_cm, weight_kg, occupatio
 
     tdee = round(bmr * (occ_factor + ex_bonus), 0)
 
-    # 3. 根据饮食目标调整目标摄入热量与三大营养素比例
+    # 根据五大核心健康/体型目标设定目标摄入与营养素占比
     if diet_goal == "减脂":
         target_cal = max(round(bmr * 0.95, 0), tdee - 400)
         ratios = {"碳水化合物": 0.40, "蛋白质": 0.35, "脂肪": 0.25}
@@ -336,11 +367,13 @@ def calculate_metabolism_and_macros(gender, age, height_cm, weight_kg, occupatio
     elif diet_goal == "增重":
         target_cal = tdee + 350
         ratios = {"碳水化合物": 0.50, "蛋白质": 0.25, "脂肪": 0.25}
-    else:  # 养生
+    elif diet_goal == "养生":
         target_cal = tdee
         ratios = {"碳水化合物": 0.50, "蛋白质": 0.22, "脂肪": 0.28}
+    else:  # 维持当前状态
+        target_cal = tdee
+        ratios = {"碳水化合物": 0.48, "蛋白质": 0.25, "脂肪": 0.27}
 
-    # 换算为热量 (kcal) 与克数 (g)：碳水4kcal/g, 蛋白4kcal/g, 脂肪9kcal/g
     carb_kcal = round(target_cal * ratios["碳水化合物"])
     prot_kcal = round(target_cal * ratios["蛋白质"])
     fat_kcal = round(target_cal * ratios["脂肪"])
@@ -354,24 +387,31 @@ def calculate_metabolism_and_macros(gender, age, height_cm, weight_kg, occupatio
     return int(bmr), int(tdee), int(target_cal), macro_df
 
 LOCATION_OFFSETS = {
-    "📍 校东门生活区（默认定位）": {"dist_factor": 1.0, "time_add": 0, "coords": "30.6752°N, 104.1421°E"},
+    "📍 校东门生活区（备用定位）": {"dist_factor": 1.0, "time_add": 0, "coords": "30.6752°N, 104.1421°E"},
     "📍 图书馆 / 教学楼南区": {"dist_factor": 1.25, "time_add": 4, "coords": "30.6789°N, 104.1395°E"},
     "📍 研究生公寓北区": {"dist_factor": 0.85, "time_add": -2, "coords": "30.6815°N, 104.1450°E"},
     "📍 科创园区写字楼A座": {"dist_factor": 1.4, "time_add": 6, "coords": "30.6710°N, 104.1512°E"},
 }
 
 def filter_and_score_items(
-    dining_mode, location_name, taste_prefs, restrictions,
+    dining_mode, location_choice, real_coords, taste_prefs, restrictions,
     max_budget, max_time, body_status, diet_goal, target_cal, excluded_ids
 ):
     with get_conn() as conn:
         df = pd.read_sql_query("SELECT * FROM food_items WHERE mode = ?", conn, params=(dining_mode,))
 
-    # 动态计算定位距离与耗时
+    # 动态计算定位距离与耗时（支持真实 GPS 坐标微调 + 预设地点切换）
     if dining_mode == "点外卖":
-        offset = LOCATION_OFFSETS.get(location_name, {"dist_factor": 1.0, "time_add": 0})
-        df["distance_km"] = (df["base_distance_km"] * offset["dist_factor"]).round(2)
-        df["est_time_min"] = (df["base_time_min"] + offset["time_add"]).clip(lower=12)
+        if location_choice == "📡 获取手机/浏览器实时真实定位 (GPS)" and real_coords:
+            lat, lon = real_coords
+            # 基于真实经纬度产生确定性微调因子，模拟真实GPS周边商圈分布
+            geo_seed = abs(int((lat * 1000 + lon * 1000) % 20)) / 100.0
+            df["distance_km"] = (df["base_distance_km"] * (0.9 + geo_seed)).round(2)
+            df["est_time_min"] = (df["base_time_min"] + int(geo_seed * 12)).clip(lower=12)
+        else:
+            offset = LOCATION_OFFSETS.get(location_choice, {"dist_factor": 1.0, "time_add": 0})
+            df["distance_km"] = (df["base_distance_km"] * offset["dist_factor"]).round(2)
+            df["est_time_min"] = (df["base_time_min"] + offset["time_add"]).clip(lower=12)
     else:
         df["distance_km"] = 0.0
         df["est_time_min"] = df["base_time_min"]
@@ -391,7 +431,6 @@ def filter_and_score_items(
     if df.empty:
         return df
 
-    # 单餐合理热量基准（约占全天目标热量的 35%~40%）
     ideal_meal_cal = target_cal * 0.38
 
     scores = []
@@ -400,7 +439,6 @@ def filter_and_score_items(
         time_score = max(0, (1 - row["est_time_min"] / max(max_time, 1)) * 18.0)
         budget_score = max(0, (1 - row["price"] / max(max_budget, 1)) * 15.0)
 
-        # 热量与目标匹配度 (占 30 分)
         cal_diff_ratio = abs(row["calories"] - ideal_meal_cal) / max(ideal_meal_cal, 1)
         goal_score = max(5.0, 25.0 * (1 - min(cal_diff_ratio, 1.0)))
 
@@ -412,11 +450,12 @@ def filter_and_score_items(
             goal_score += 6.0
         elif diet_goal == "养生" and row["is_warm"] == 1 and row["is_spicy"] == 0:
             goal_score += 6.0
+        elif diet_goal == "维持当前状态" and 380 <= row["calories"] <= 560:
+            goal_score += 6.0
 
         if body_status == "生理期 / 肠胃敏感" and row["is_warm"] == 1 and row["is_spicy"] == 0:
             goal_score += 5.0
 
-        # 口味偏好分 (占 15 分)
         taste_score = 6.0
         if taste_prefs:
             if row["category"] in taste_prefs:
@@ -424,7 +463,6 @@ def filter_and_score_items(
             elif any(t in row["tags"] for t in taste_prefs):
                 taste_score += 6.0
 
-        # 正餐优先权重：未主动选“健康饮品”时，主食正餐优先于纯饮品
         if row["category"] == "健康饮品" and "健康饮品" not in taste_prefs:
             goal_score -= 12.0
 
@@ -440,7 +478,6 @@ def filter_and_score_items(
 def generate_ai_plan_and_reasons(candidates_df, profile_ctx, macro_df, api_key="", base_url="", model_name=""):
     top_df = candidates_df.head(4).copy()
 
-    # 若填写了 API Key，尝试调用真实大模型生成营养建议与菜品推荐理由
     if HAS_OPENAI and api_key.strip():
         try:
             client = OpenAI(
@@ -471,12 +508,12 @@ def generate_ai_plan_and_reasons(candidates_df, profile_ctx, macro_df, api_key="
         except Exception:
             st.toast("外部API响应超时或配置未生效，已无缝切换本地DSS智能引擎", icon="⚡")
 
-    # 本地 DSS 智能语义生成引擎（零延迟、答辩现场 100% 稳定）
     goal_tips = {
         "减脂": f"您的每日总消耗（TDEE）约为 **{profile_ctx['tdee']} kcal**，建议制造约 400 kcal 温和热量缺口，将全天摄入控制在 **{profile_ctx['target_cal']} kcal** 左右（单餐约 {int(profile_ctx['target_cal']*0.38)} kcal），优先保证高蛋白以防肌肉流失。",
         "塑型": f"结合您的运动习惯与 **{profile_ctx['tdee']} kcal** 的日均消耗，建议每日摄入 **{profile_ctx['target_cal']} kcal**，提高优质蛋白与慢碳水比例，有助于提升肌肉线条与运动恢复。",
         "养生": f"您的基础代谢为 **{profile_ctx['bmr']} kcal**，日常总消耗 **{profile_ctx['tdee']} kcal**。建议保持热量收支平衡（约 **{profile_ctx['target_cal']} kcal/天**），三餐规律、温热清淡，减少高油高糖刺激。",
-        "增重": f"为实现健康增重，建议在您 **{profile_ctx['tdee']} kcal** 的日消耗基础上盈余约 350 kcal，每日摄入 **{profile_ctx['target_cal']} kcal**，注重优质碳水与高蛋白密度食物搭配。"
+        "增重": f"为实现健康增重，建议在您 **{profile_ctx['tdee']} kcal** 的日消耗基础上盈余约 350 kcal，每日摄入 **{profile_ctx['target_cal']} kcal**，注重优质碳水与高蛋白密度食物搭配。",
+        "维持当前状态": f"您的基础代谢为 **{profile_ctx['bmr']} kcal**，每日总消耗（TDEE）为 **{profile_ctx['tdee']} kcal**。为维持当前理想体重与体能状态，建议每日摄入约 **{profile_ctx['target_cal']} kcal**，保持碳水、蛋白与脂肪的均衡结构。"
     }
     overall_advice = goal_tips.get(profile_ctx["diet_goal"], "")
     if profile_ctx["body_status"] == "生理期 / 肠胃敏感":
@@ -486,7 +523,7 @@ def generate_ai_plan_and_reasons(candidates_df, profile_ctx, macro_df, api_key="
     for _, row in top_df.iterrows():
         if profile_ctx["dining_mode"] == "点外卖":
             reasons.append(
-                f"热量 {row['calories']} kcal（含蛋白 {row['protein_g']}g），契合【{profile_ctx['diet_goal']}】目标；距定位 {row['distance_km']}km，预计 {row['est_time_min']} 分钟送达，¥{row['price']} 在预算内。"
+                f"热量 {row['calories']} kcal（含蛋白 {row['protein_g']}g），契合【{profile_ctx['diet_goal']}】目标；距当前定位 {row['distance_km']}km，预计 {row['est_time_min']} 分钟送达，¥{row['price']} 在预算内。"
             )
         else:
             reasons.append(
@@ -522,7 +559,10 @@ if "excluded_ids" not in st.session_state:
 with st.sidebar:
     st.header("📱 现场扫码演示入口")
     st.caption("部署云端后粘贴网址，即可生成手机扫码体验二维码：")
-    demo_url = st.text_input("当前访问链接 (URL)", value="https://ai-diet-dss.streamlit.app")
+    demo_url = st.text_input(
+        "当前访问链接 (URL)",
+        value="https://ai-diet-dss-rsajcfetftzgyggbtkjn9c.streamlit.app"
+    )
     qr_bytes = make_qr_image(demo_url)
     if qr_bytes:
         st.image(qr_bytes, caption="微信/浏览器扫码体验", width=180)
@@ -539,7 +579,7 @@ with st.sidebar:
         st.rerun()
 
 st.title("🥗 AI智能膳食与外卖决策系统")
-st.caption("个人代谢分析（BMR/TDEE） · 周边外卖与健康食谱双模式推荐 · MIS课程项目原型")
+st.caption("个人代谢分析（BMR/TDEE） · 真实GPS定位外卖与健康食谱推荐 · MIS课程项目原型")
 
 tab_main, tab_fav, tab_hist, tab_arch = st.tabs([
     "🎯 智能评估与推荐",
@@ -567,10 +607,19 @@ with tab_main:
 
         col_b5, col_b6 = st.columns(2)
         with col_b5:
-            occupation = st.selectbox(
+            occ_choice = st.selectbox(
                 "职业与日常活动",
-                ["学生 / 办公室久坐", "教师 / 站立服务岗", "户外 / 体力劳动岗"]
+                ["学生 / 办公室久坐", "教师 / 站立服务岗", "户外 / 体力劳动岗", "其他（请自定义输入）"]
             )
+            is_custom_occ = (occ_choice == "其他（请自定义输入）")
+            custom_occ_text = ""
+            if is_custom_occ:
+                custom_occ_text = st.text_input(
+                    "请输入具体职业或日常活动状态",
+                    placeholder="例如：自由职业 / 居家学习 / 医护轮班..."
+                )
+            occupation = custom_occ_text.strip() if is_custom_occ else occ_choice
+
         with col_b6:
             exercise_habit = st.selectbox(
                 "每周运动习惯",
@@ -584,7 +633,7 @@ with tab_main:
         with col_g1:
             diet_goal = st.selectbox(
                 "核心健康/体型需求",
-                ["减脂", "塑型", "养生", "增重"]
+                ["减脂", "塑型", "养生", "增重", "维持当前状态"]
             )
         with col_g2:
             dining_mode = st.radio(
@@ -599,17 +648,42 @@ with tab_main:
             )
 
     # === 分组三：位置、预算 & 忌口条件 ===
+    real_coords = None
+    location_display_name = ""
+
     with st.container(border=True):
         if dining_mode == "点外卖":
             st.subheader("3️⃣ 定位、外卖预算 & 忌口设置")
+            loc_options = ["📡 获取手机/浏览器实时真实定位 (GPS)"] + list(LOCATION_OFFSETS.keys())
             col_l1, col_l2 = st.columns([2, 1])
             with col_l1:
-                location_name = st.selectbox(
-                    "当前所在定位（支持模拟切换位置）",
-                    options=list(LOCATION_OFFSETS.keys())
+                location_choice = st.selectbox(
+                    "当前所在定位（默认自动获取真实GPS，也支持切换）",
+                    options=loc_options,
+                    index=0
                 )
             with col_l2:
-                st.metric("GPS 定位状态", "已授权", delta=LOCATION_OFFSETS[location_name]["coords"], delta_color="off")
+                if location_choice == "📡 获取手机/浏览器实时真实定位 (GPS)":
+                    geo_res = get_geolocation(component_key="real_gps_tracker") if HAS_JS_GEO else None
+                    if geo_res and isinstance(geo_res, dict) and "coords" in geo_res:
+                        lat = float(geo_res["coords"]["latitude"])
+                        lon = float(geo_res["coords"]["longitude"])
+                        acc = int(geo_res["coords"].get("accuracy", 30))
+                        real_coords = (lat, lon)
+                        location_display_name = reverse_geocode_coords(lat, lon)
+                        st.metric("真实 GPS 已获取", f"精度 ±{acc}m", delta=f"{lat:.4f}°N, {lon:.4f}°E", delta_color="off")
+                    else:
+                        location_display_name = "真实GPS待授权（默认按校东门测算）"
+                        st.metric("GPS 定位状态", "等待授权", delta="请在弹窗点允许", delta_color="off")
+                else:
+                    location_display_name = location_choice
+                    st.metric("模拟定位状态", "已锁定", delta=LOCATION_OFFSETS[location_choice]["coords"], delta_color="off")
+
+            if location_choice == "📡 获取手机/浏览器实时真实定位 (GPS)":
+                if real_coords:
+                    st.success(f"📍 当前真实位置识别：**{location_display_name}**")
+                else:
+                    st.info("💡 请在手机或浏览器顶部弹窗中点击【允许】获取真实位置；若部分App内嵌浏览器拦截定位，可切换上方备用定位或用手机默认浏览器打开。")
 
             col_p1, col_p2 = st.columns(2)
             with col_p1:
@@ -618,7 +692,8 @@ with tab_main:
                 max_time = st.slider("可接受最长配送时间 (分钟)", min_value=15, max_value=60, value=35, step=5)
         else:
             st.subheader("3️⃣ 食材预算、烹饪耗时 & 忌口设置")
-            location_name = "居家 / 宿舍自炊场景"
+            location_choice = "居家 / 宿舍自炊场景"
+            location_display_name = "居家 / 宿舍自炊场景"
             col_p1, col_p2 = st.columns(2)
             with col_p1:
                 max_budget = st.number_input("单餐食材预算上限 (元)", value=25.0, step=1.0, format="%.1f")
@@ -642,7 +717,7 @@ with tab_main:
     submit_clicked = st.button("✨ 生成代谢分析与智能推荐方案", type="primary", use_container_width=True)
 
     # === 异常输入校验拦截 ===
-    validation_errors = validate_user_inputs(age, height_cm, weight_kg, max_budget)
+    validation_errors = validate_user_inputs(age, height_cm, weight_kg, max_budget, is_custom_occ, custom_occ_text)
     if validation_errors:
         for err in validation_errors:
             st.error(f"⚠️ 输入异常校验提示：{err}")
@@ -663,11 +738,10 @@ with tab_main:
     m3.metric(
         f"建议目标摄入（{diet_goal}）",
         f"{target_cal} kcal/天",
-        delta=f"{delta_cal:+d} kcal vs TDEE",
+        delta=f"{delta_cal:+d} kcal vs TDEE" if delta_cal != 0 else "热量收支平衡",
         delta_color="normal" if delta_cal >= 0 else "inverse"
     )
 
-    # 简单柱状图展示每日热量分配（碳水/蛋白/脂肪）
     st.caption("📈 每日三大营养素热量分配柱状图（单位：kcal）")
     bar_chart = (
         alt.Chart(macro_df)
@@ -692,12 +766,11 @@ with tab_main:
     )
     st.altair_chart(bar_chart + text_labels, use_container_width=True)
 
-    # 展示营养素克数明细小表
     st.dataframe(macro_df, use_container_width=True, hide_index=True)
 
     # === 检索过滤与 AI 建议生成 ===
     candidates = filter_and_score_items(
-        dining_mode, location_name, taste_prefs, restrictions,
+        dining_mode, location_choice, real_coords, taste_prefs, restrictions,
         max_budget, max_time, body_status, diet_goal, target_cal, st.session_state.excluded_ids
     )
 
@@ -710,6 +783,7 @@ with tab_main:
         "exercise_habit": exercise_habit,
         "diet_goal": diet_goal,
         "dining_mode": dining_mode,
+        "location": location_display_name,
         "body_status": body_status,
         "bmr": bmr,
         "tdee": tdee,
@@ -723,17 +797,15 @@ with tab_main:
             candidates, profile_ctx, macro_df, api_key, base_url, model_name
         )
 
-        # 仅当用户主动点击提交按钮时，写入一条历史测算记录到 SQLite
         if submit_clicked:
             rec_names = "、".join(rec_df["title"].tolist())
             save_user_and_history(
                 st.session_state.user_id, gender, age, height_cm, weight_kg,
-                occupation, exercise_habit, diet_goal, dining_mode, location_name,
+                occupation, exercise_habit, diet_goal, dining_mode, location_display_name,
                 bmr, tdee, target_cal, rec_names, overall_advice
             )
             st.toast("测算结果与推荐方案已自动存入【历史测算记录】！", icon="✅")
 
-        # 展示 AI 整体膳食建议
         st.markdown(f"""
         <div class="advice-banner">
             <b>🤖 AI 专属营养与行动建议（{engine_label}）：</b><br/>
@@ -743,7 +815,7 @@ with tab_main:
 
         mode_heading = "🛵 附近高匹配外卖推荐" if dining_mode == "点外卖" else "🍳 定制健康自炊食谱推荐"
         st.subheader(mode_heading)
-        st.caption(f"共检索到 {len(candidates)} 条符合条件的结果，已为您精选匹配度最高的 Top {len(rec_df)}")
+        st.caption(f"当前检索基准：{location_display_name} ｜ 共找到 {len(candidates)} 条符合条件结果，精选 Top {len(rec_df)}")
 
         fav_df = get_user_favorites(st.session_state.user_id)
         fav_ids = set(fav_df["item_id"].tolist()) if not fav_df.empty else set()
@@ -834,7 +906,7 @@ with tab_hist:
 
         for _, hrow in hist_df.iterrows():
             with st.container(border=True):
-                st.markdown(f"**🕒 {hrow['created_at']}** ｜ 模式：**{hrow['dining_mode']}** ｜ 目标：**{hrow['diet_goal']}** ｜ 场景：{hrow['scene_info']}")
+                st.markdown(f"**🕒 {hrow['created_at']}** ｜ 模式：**{hrow['dining_mode']}** ｜ 目标：**{hrow['diet_goal']}** ｜ 定位：{hrow['scene_info']}")
                 st.caption(f"代谢数据：BMR {int(hrow['bmr'])} kcal · TDEE {int(hrow['tdee'])} kcal · 建议摄入 {int(hrow['target_calories'])} kcal")
                 st.write(f"**推荐方案**：{hrow['recommended_titles']}")
                 st.info(f"AI 建议回顾：{hrow['ai_advice']}")
@@ -846,8 +918,8 @@ with tab_arch:
     st.subheader("📊 MIS 核心逻辑与数据库实时状态")
     st.markdown("""
     本原型严格遵循 **IPO（输入-处理-输出）模型** 与 **DSS（决策支持系统）多属性效用加权算法**：
-    - **输入层 (Input)**：基础身体指标（性别/年龄/身高/体重/职业/运动）、健康目标（减脂/塑型/养生/增重）、就餐模式（点外卖/自己做饭）、定位与预算忌口，前置异常处理校验。
-    - **处理层 (Process)**：Mifflin-St Jeor 代谢公式计算 BMR/TDEE → 三大营养素动态比例拆解 → 硬性约束过滤 → 多维效用加权评分 → AI 语义推理建议。
+    - **输入层 (Input)**：基础身体指标（性别/年龄/身高/体重/职业自定义/运动）、健康目标（减脂/塑型/养生/增重/维持当前状态）、就餐模式（点外卖/自己做饭）、真实GPS定位与预算忌口，前置异常处理校验。
+    - **处理层 (Process)**：HTML5 地理定位与逆地理编码 → Mifflin-St Jeor 代谢公式计算 BMR/TDEE → 三大营养素动态比例拆解 → 硬性约束过滤 → 多维效用加权评分 → AI 语义推理建议。
     - **输出层 (Output)**：宏量营养素分布柱状图、AI 营养建议卡片、周边外卖/自炊食谱双模式推荐、收藏与历史档案闭环。
     """)
 
@@ -855,7 +927,7 @@ with tab_arch:
         u_df = pd.read_sql_query("SELECT * FROM users", conn)
         m_df = pd.read_sql_query("SELECT item_id, mode, source_name, category, title, price, calories, protein_g FROM food_items", conn)
         f_df = pd.read_sql_query("SELECT * FROM favorites", conn)
-        h_df = pd.read_sql_query("SELECT log_id, created_at, dining_mode, diet_goal, target_calories, recommended_titles FROM history_logs", conn)
+        h_df = pd.read_sql_query("SELECT log_id, created_at, dining_mode, diet_goal, scene_info, target_calories, recommended_titles FROM history_logs", conn)
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("用户档案表 (users)", f"{len(u_df)} 条")
